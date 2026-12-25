@@ -20,7 +20,17 @@ actor SoundPlayer {
 
     private init() {
         #if os(iOS)
-        observeMediaServicesReset()
+        // Actor initializers are nonisolated, so register the reset observer
+        // here instead of calling an actor-isolated helper.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task {
+                await SoundPlayer.shared.handleMediaServicesReset()
+            }
+        }
         #endif
     }
 
@@ -57,7 +67,7 @@ actor SoundPlayer {
                 engine.prepare()
                 try engine.start()
             }
-            player.play()
+            try player.playAudio()
         } catch {
             await cleanupFailedPlayback(requestID: requestID, epoch: epoch)
             throw error
@@ -183,18 +193,6 @@ actor SoundPlayer {
     }
 
     #if os(iOS)
-    private func observeMediaServicesReset() {
-        NotificationCenter.default.addObserver(
-            forName: AVAudioSession.mediaServicesWereResetNotification,
-            object: nil,
-            queue: nil
-        ) { _ in
-            Task {
-                await SoundPlayer.shared.handleMediaServicesReset()
-            }
-        }
-    }
-
     private func handleMediaServicesReset() {
         // iOS invalidates the session and audio graph; the next tap must
         // restore category/options and rebuild the engine from scratch.
