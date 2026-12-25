@@ -38,39 +38,49 @@ actor SoundPlayer {
         // Ignore submissions that lost the tap-time race to a newer request.
         guard requestID > latestRequestID else { return }
         latestRequestID = requestID
-        let epoch = audioEpoch
 
-        // Finish any in-flight idle teardown before starting again so a late
-        // deactivation cannot undo a newly requested chime.
-        if let teardownTask {
-            await teardownTask.value
-        }
-        guard isCurrent(requestID: requestID, epoch: epoch) else { return }
+        while true {
+            let epoch = audioEpoch
 
-        do {
-            try await prepareSessionIfNeeded()
-            guard isCurrent(requestID: requestID, epoch: epoch) else { return }
+            // Finish any in-flight idle teardown before starting again so a late
+            // deactivation cannot undo a newly requested chime.
+            if let teardownTask {
+                await teardownTask.value
+            }
+            guard requestID == latestRequestID else { return }
+            guard epoch == audioEpoch else { continue }
 
-            try configureEngineIfNeeded()
-            let buffer = try makeChimeBuffer()
-            guard isCurrent(requestID: requestID, epoch: epoch) else { return }
+            do {
+                try await prepareSessionIfNeeded(requestID: requestID, epoch: epoch)
+                guard requestID == latestRequestID else { return }
+                guard epoch == audioEpoch else { continue }
 
-            player.stop()
-            activeRequestID = requestID
-            player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
-                Task {
-                    await self.playbackDidFinish(requestID: requestID)
+                try configureEngineIfNeeded()
+                let buffer = try makeChimeBuffer()
+                guard requestID == latestRequestID else { return }
+                guard epoch == audioEpoch else { continue }
+
+                player.stop()
+                activeRequestID = requestID
+                player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+                    Task {
+                        await self.playbackDidFinish(requestID: requestID)
+                    }
                 }
-            }
 
-            if !engine.isRunning {
-                engine.prepare()
-                try engine.start()
+                if !engine.isRunning {
+                    engine.prepare()
+                    try engine.start()
+                }
+                try player.playAudio()
+                return
+            } catch {
+                if requestID == latestRequestID, epoch != audioEpoch {
+                    continue
+                }
+                await cleanupFailedPlayback(requestID: requestID, epoch: epoch)
+                throw error
             }
-            try player.playAudio()
-        } catch {
-            await cleanupFailedPlayback(requestID: requestID, epoch: epoch)
-            throw error
         }
     }
 
@@ -78,10 +88,14 @@ actor SoundPlayer {
         requestID == latestRequestID && epoch == audioEpoch
     }
 
-    private func prepareSessionIfNeeded() async throws {
+    private func prepareSessionIfNeeded(requestID: Int, epoch: Int) async throws {
         #if os(iOS)
         await lockSession()
         defer { unlockSession() }
+
+        // A newer tap or media-services reset may have arrived while waiting
+        // for the session lock. Skip the unnecessary activation in that case.
+        guard isCurrent(requestID: requestID, epoch: epoch) else { return }
 
         let session = AVAudioSession.sharedInstance()
 

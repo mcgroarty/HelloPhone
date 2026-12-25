@@ -10,6 +10,9 @@ struct ContentView: View {
     @State private var soundError: String?
     @State private var playRequestID = 0
 
+    @MainActor
+    private static var nextPlayRequestID = 0
+
     var body: some View {
         ScrollView {
             VStack(spacing: 28) {
@@ -65,8 +68,9 @@ struct ContentView: View {
     }
 
     private func playSound() {
-        playRequestID += 1
-        let requestID = playRequestID
+        Self.nextPlayRequestID += 1
+        let requestID = Self.nextPlayRequestID
+        playRequestID = requestID
         Task {
             do {
                 try await SoundPlayer.shared.playChime(requestID: requestID)
