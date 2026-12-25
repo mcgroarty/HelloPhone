@@ -8,6 +8,10 @@ import AppKit
 struct ContentView: View {
     @State private var sliderValue = 0.0
     @State private var soundError: String?
+    @State private var playRequestID = 0
+
+    @MainActor
+    private static var nextPlayRequestID = 0
 
     var body: some View {
         ScrollView {
@@ -64,11 +68,18 @@ struct ContentView: View {
     }
 
     private func playSound() {
-        do {
-            try SoundPlayer.shared.playChime()
-            soundError = nil
-        } catch {
-            soundError = "Could not play sound: \(error.localizedDescription)"
+        Self.nextPlayRequestID += 1
+        let requestID = Self.nextPlayRequestID
+        playRequestID = requestID
+        Task {
+            do {
+                try await SoundPlayer.shared.playChime(requestID: requestID)
+                guard requestID == playRequestID else { return }
+                soundError = nil
+            } catch {
+                guard requestID == playRequestID else { return }
+                soundError = "Could not play sound: \(error.localizedDescription)"
+            }
         }
     }
 }
