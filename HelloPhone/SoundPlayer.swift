@@ -12,12 +12,21 @@ actor SoundPlayer {
     private var isEngineConfigured = false
     private var isSessionConfigured = false
     private var playGeneration = 0
+    private var activeGeneration: Int?
+    private var teardownTask: Task<Void, Never>?
 
     private init() {}
 
     func playChime() async throws {
         playGeneration += 1
         let generation = playGeneration
+
+        // Finish any in-flight idle teardown before starting again so a late
+        // deactivation cannot undo a newly requested chime.
+        if let teardownTask {
+            await teardownTask.value
+        }
+        guard generation == playGeneration else { return }
 
         try await prepareSessionIfNeeded()
         guard generation == playGeneration else { return }
@@ -29,8 +38,16 @@ actor SoundPlayer {
         if player.isPlaying {
             player.stop()
         }
-        player.scheduleBuffer(buffer, completionHandler: nil)
+
+        activeGeneration = generation
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            Task {
+                await self.playbackDidFinish(generation: generation)
+            }
+        }
+
         if !engine.isRunning {
+            engine.prepare()
             try engine.start()
         }
         player.play()
@@ -67,6 +84,38 @@ actor SoundPlayer {
         engine.connect(player, to: engine.mainMixerNode, format: format)
         engine.prepare()
         isEngineConfigured = true
+    }
+
+    private func playbackDidFinish(generation: Int) {
+        // Stopping the player also delivers this callback. Ignore completions
+        // from a superseded chime so they cannot halt a newer playback.
+        guard generation == playGeneration, activeGeneration == generation else { return }
+        activeGeneration = nil
+
+        teardownTask = Task {
+            await self.tearDownPlaybackIfIdle(generation: generation)
+        }
+    }
+
+    private func tearDownPlaybackIfIdle(generation: Int) async {
+        guard generation == playGeneration else { return }
+
+        player.stop()
+        if engine.isRunning {
+            engine.stop()
+        }
+
+        // A newer tap may have arrived while the engine was stopping. Leave
+        // the session active so that request can restart playback immediately.
+        guard generation == playGeneration else { return }
+
+        #if os(iOS)
+        // Async deactivation stays off the main thread and notifies other
+        // audio clients that they may resume.
+        _ = try? await AVAudioSession.sharedInstance().deactivate(
+            options: [.notifyOthersOnDeactivation]
+        )
+        #endif
     }
 
     private func makeChimeBuffer() throws -> AVAudioPCMBuffer {
