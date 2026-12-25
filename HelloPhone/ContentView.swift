@@ -64,11 +64,13 @@ struct ContentView: View {
     }
 
     private func playSound() {
-        do {
-            try SoundPlayer.shared.playChime()
-            soundError = nil
-        } catch {
-            soundError = "Could not play sound: \(error.localizedDescription)"
+        Task {
+            do {
+                try await SoundPlayer.shared.playChime()
+                soundError = nil
+            } catch {
+                soundError = "Could not play sound: \(error.localizedDescription)"
+            }
         }
     }
 }

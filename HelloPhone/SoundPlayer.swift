@@ -1,22 +1,31 @@
 import AVFoundation
 import Foundation
 
-@MainActor
-final class SoundPlayer {
+/// Owns audio engine and session work off the main actor so playback stays
+/// responsive and does not trigger iOS main-thread hang-risk warnings.
+actor SoundPlayer {
     static let shared = SoundPlayer()
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let sampleRate: Double = 44_100
-    private var isConfigured = false
+    private var isEngineConfigured = false
+    private var isSessionConfigured = false
+    private var playGeneration = 0
 
     private init() {}
 
-    func playChime() throws {
-        try configureSessionIfNeeded()
-        try configureEngineIfNeeded()
+    func playChime() async throws {
+        playGeneration += 1
+        let generation = playGeneration
 
+        try await prepareSessionIfNeeded()
+        guard generation == playGeneration else { return }
+
+        try configureEngineIfNeeded()
         let buffer = try makeChimeBuffer()
+        guard generation == playGeneration else { return }
+
         if player.isPlaying {
             player.stop()
         }
@@ -27,16 +36,28 @@ final class SoundPlayer {
         player.play()
     }
 
-    private func configureSessionIfNeeded() throws {
+    private func prepareSessionIfNeeded() async throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        try session.setActive(true)
+
+        // setCategory is a synchronous XPC call. Keep it off the main thread,
+        // and do not re-apply it after the session is already active.
+        if !isSessionConfigured {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            isSessionConfigured = true
+        }
+
+        // iOS 27's async activate API avoids blocking the caller. Re-activate
+        // on each play so interruptions can recover without setActive.
+        let activated = try await session.activate()
+        guard activated else {
+            throw SoundPlayerError.sessionActivationFailed
+        }
         #endif
     }
 
     private func configureEngineIfNeeded() throws {
-        guard !isConfigured else { return }
+        guard !isEngineConfigured else { return }
 
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
             throw SoundPlayerError.invalidFormat
@@ -45,7 +66,7 @@ final class SoundPlayer {
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
         engine.prepare()
-        isConfigured = true
+        isEngineConfigured = true
     }
 
     private func makeChimeBuffer() throws -> AVAudioPCMBuffer {
@@ -87,9 +108,10 @@ final class SoundPlayer {
     }
 }
 
-enum SoundPlayerError: LocalizedError {
+nonisolated enum SoundPlayerError: LocalizedError, Sendable {
     case invalidFormat
     case bufferAllocationFailed
+    case sessionActivationFailed
 
     var errorDescription: String? {
         switch self {
@@ -97,6 +119,8 @@ enum SoundPlayerError: LocalizedError {
             return "The audio format could not be created."
         case .bufferAllocationFailed:
             return "The chime audio buffer could not be created."
+        case .sessionActivationFailed:
+            return "The audio session could not be activated."
         }
     }
 }
