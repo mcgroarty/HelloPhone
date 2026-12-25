@@ -69,7 +69,7 @@ struct ContentView: View {
         let requestID = playRequestID
         Task {
             do {
-                try await SoundPlayer.shared.playChime()
+                try await SoundPlayer.shared.playChime(requestID: requestID)
                 guard requestID == playRequestID else { return }
                 soundError = nil
             } catch {

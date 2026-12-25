@@ -6,55 +6,73 @@ import Foundation
 actor SoundPlayer {
     static let shared = SoundPlayer()
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let sampleRate: Double = 44_100
     private var isEngineConfigured = false
     private var isSessionConfigured = false
-    private var playGeneration = 0
-    private var activeGeneration: Int?
+    private var latestRequestID = 0
+    private var activeRequestID: Int?
+    private var audioEpoch = 0
     private var teardownTask: Task<Void, Never>?
+    private var sessionLocked = false
+    private var sessionWaiters: [CheckedContinuation<Void, Never>] = []
 
-    private init() {}
+    private init() {
+        #if os(iOS)
+        observeMediaServicesReset()
+        #endif
+    }
 
-    func playChime() async throws {
-        playGeneration += 1
-        let generation = playGeneration
+    func playChime(requestID: Int) async throws {
+        // Ignore submissions that lost the tap-time race to a newer request.
+        guard requestID > latestRequestID else { return }
+        latestRequestID = requestID
+        let epoch = audioEpoch
 
         // Finish any in-flight idle teardown before starting again so a late
         // deactivation cannot undo a newly requested chime.
         if let teardownTask {
             await teardownTask.value
         }
-        guard generation == playGeneration else { return }
+        guard isCurrent(requestID: requestID, epoch: epoch) else { return }
 
-        try await prepareSessionIfNeeded()
-        guard generation == playGeneration else { return }
+        do {
+            try await prepareSessionIfNeeded()
+            guard isCurrent(requestID: requestID, epoch: epoch) else { return }
 
-        try configureEngineIfNeeded()
-        let buffer = try makeChimeBuffer()
-        guard generation == playGeneration else { return }
+            try configureEngineIfNeeded()
+            let buffer = try makeChimeBuffer()
+            guard isCurrent(requestID: requestID, epoch: epoch) else { return }
 
-        if player.isPlaying {
             player.stop()
-        }
-
-        activeGeneration = generation
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
-            Task {
-                await self.playbackDidFinish(generation: generation)
+            activeRequestID = requestID
+            player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+                Task {
+                    await self.playbackDidFinish(requestID: requestID)
+                }
             }
-        }
 
-        if !engine.isRunning {
-            engine.prepare()
-            try engine.start()
+            if !engine.isRunning {
+                engine.prepare()
+                try engine.start()
+            }
+            player.play()
+        } catch {
+            await cleanupFailedPlayback(requestID: requestID, epoch: epoch)
+            throw error
         }
-        player.play()
+    }
+
+    private func isCurrent(requestID: Int, epoch: Int) -> Bool {
+        requestID == latestRequestID && epoch == audioEpoch
     }
 
     private func prepareSessionIfNeeded() async throws {
         #if os(iOS)
+        await lockSession()
+        defer { unlockSession() }
+
         let session = AVAudioSession.sharedInstance()
 
         // setCategory is a synchronous XPC call. Keep it off the main thread,
@@ -86,19 +104,39 @@ actor SoundPlayer {
         isEngineConfigured = true
     }
 
-    private func playbackDidFinish(generation: Int) {
+    private func playbackDidFinish(requestID: Int) {
         // Stopping the player also delivers this callback. Ignore completions
         // from a superseded chime so they cannot halt a newer playback.
-        guard generation == playGeneration, activeGeneration == generation else { return }
-        activeGeneration = nil
+        guard requestID == latestRequestID, activeRequestID == requestID else { return }
+        beginTeardown(requestID: requestID)
+    }
 
-        teardownTask = Task {
-            await self.tearDownPlaybackIfIdle(generation: generation)
+    private func cleanupFailedPlayback(requestID: Int, epoch: Int) async {
+        guard isCurrent(requestID: requestID, epoch: epoch) else { return }
+
+        // Flush any buffer queued before a failed start, then stop the engine
+        // before suspending so a later tap cannot inherit leftover playback.
+        activeRequestID = nil
+        player.stop()
+        if engine.isRunning {
+            engine.stop()
+        }
+
+        beginTeardown(requestID: requestID)
+        if let teardownTask {
+            await teardownTask.value
         }
     }
 
-    private func tearDownPlaybackIfIdle(generation: Int) async {
-        guard generation == playGeneration else { return }
+    private func beginTeardown(requestID: Int) {
+        activeRequestID = nil
+        teardownTask = Task {
+            await self.tearDownPlaybackIfIdle(requestID: requestID)
+        }
+    }
+
+    private func tearDownPlaybackIfIdle(requestID: Int) async {
+        guard requestID == latestRequestID else { return }
 
         player.stop()
         if engine.isRunning {
@@ -107,9 +145,16 @@ actor SoundPlayer {
 
         // A newer tap may have arrived while the engine was stopping. Leave
         // the session active so that request can restart playback immediately.
-        guard generation == playGeneration else { return }
+        guard requestID == latestRequestID else { return }
 
+        await deactivateSessionIfNeeded()
+    }
+
+    private func deactivateSessionIfNeeded() async {
         #if os(iOS)
+        await lockSession()
+        defer { unlockSession() }
+
         // Async deactivation stays off the main thread and notifies other
         // audio clients that they may resume.
         _ = try? await AVAudioSession.sharedInstance().deactivate(
@@ -117,6 +162,53 @@ actor SoundPlayer {
         )
         #endif
     }
+
+    private func lockSession() async {
+        if !sessionLocked {
+            sessionLocked = true
+            return
+        }
+
+        await withCheckedContinuation { continuation in
+            sessionWaiters.append(continuation)
+        }
+    }
+
+    private func unlockSession() {
+        if sessionWaiters.isEmpty {
+            sessionLocked = false
+        } else {
+            sessionWaiters.removeFirst().resume()
+        }
+    }
+
+    #if os(iOS)
+    private func observeMediaServicesReset() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task {
+                await SoundPlayer.shared.handleMediaServicesReset()
+            }
+        }
+    }
+
+    private func handleMediaServicesReset() {
+        // iOS invalidates the session and audio graph; the next tap must
+        // restore category/options and rebuild the engine from scratch.
+        audioEpoch += 1
+        activeRequestID = nil
+        isSessionConfigured = false
+        isEngineConfigured = false
+
+        player.stop()
+        engine.stop()
+        engine = AVAudioEngine()
+        player = AVAudioPlayerNode()
+    }
+    #endif
 
     private func makeChimeBuffer() throws -> AVAudioPCMBuffer {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else {
