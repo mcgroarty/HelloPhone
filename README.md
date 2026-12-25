@@ -1,2 +1,2 @@
 # HelloPhone
-Testing how well AI can handle a simple iPhone app
+Testing how well AI can handle a simple iPhone and Desktop app
