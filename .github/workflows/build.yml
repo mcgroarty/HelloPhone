@@ -1,0 +1,61 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build macOS, iPhone, and iPad
+    runs-on: xcode-27
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          xcodebuild -project HelloPhone.xcodeproj -scheme HelloPhone -showdestinations
+
+      - name: Build macOS
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project HelloPhone.xcodeproj \
+            -scheme HelloPhone \
+            -configuration Debug \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath DerivedData/macOS \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build iPhone
+        run: |
+          set -euo pipefail
+          destination="$(python3 scripts/pick_simulator.py iPhone)"
+          echo "Using iPhone destination: ${destination}"
+          xcodebuild \
+            -project HelloPhone.xcodeproj \
+            -scheme HelloPhone \
+            -configuration Debug \
+            -destination "${destination}" \
+            -derivedDataPath DerivedData/iPhone \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Build iPad
+        run: |
+          set -euo pipefail
+          destination="$(python3 scripts/pick_simulator.py iPad)"
+          echo "Using iPad destination: ${destination}"
+          xcodebuild \
+            -project HelloPhone.xcodeproj \
+            -scheme HelloPhone \
+            -configuration Debug \
+            -destination "${destination}" \
+            -derivedDataPath DerivedData/iPad \
+            CODE_SIGNING_ALLOWED=NO \
+            build
